@@ -20,10 +20,12 @@ const isDragging = ref(false);
 let socket = null;
 let reconnectTimer = null;
 
+// const connectWebSocket = () => {
+//   const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+//   const wsUrl = `${protocol}//${window.location.hostname}:10000/ws`;
 const connectWebSocket = () => {
   const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-  const wsUrl = `${protocol}//${window.location.hostname}:10000/ws`;
-
+  const wsUrl = `${protocol}//${window.location.host}/ws`;
   socket = new WebSocket(wsUrl);
 
   socket.onmessage = (event) => {
@@ -251,6 +253,3 @@ onUnmounted(() => {
     </main>
   </div>
 </template>
-```[cite: 1, 2, 4, 5, 6]
-
-After rebuilding your Vue bundle (`frontend/dist`) and running `cargo build --release`, dragging any card updates the grid immediately and saves the new order in `data/dashboard.db`[cite: 1].

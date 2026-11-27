@@ -16,19 +16,36 @@ fn http_client() -> &'static Client {
         Client::builder()
             .timeout(Duration::from_millis(1500))
             .connect_timeout(Duration::from_millis(1200))
-            // Allow self-signed or local homelab certs while still verifying TLS handshake
             .danger_accept_invalid_certs(true)
-            // Avoid following infinite redirect loops; 3xx still indicates a live HTTP listener
             .redirect(reqwest::redirect::Policy::none())
             .build()
             .expect("failed to build HTTP probe client")
     })
 }
 
-pub async fn check_liveness(state: &SharedState, raw_url: &str) -> (&'static str, String) {
+
+pub async fn check_liveness_with_metrics(
+    state: &SharedState,
+    raw_url: &str,
+) -> (&'static str, Option<u64>, String, Option<String>) {
+    let start = Instant::now();
+    let (status, detail, resolved_ip) = check_liveness(state, raw_url).await;
+    let elapsed_ms = start.elapsed().as_millis() as u64;
+
+    if status == "online" {
+        ("online", Some(elapsed_ms), detail, resolved_ip)
+    } else {
+        ("offline", None, detail, resolved_ip)
+    }
+}
+
+pub async fn check_liveness(
+    state: &SharedState,
+    raw_url: &str,
+) -> (&'static str, String, Option<String>) {
     let trimmed = raw_url.trim();
     if trimmed.is_empty() {
-        return ("offline", "Empty URL".to_string());
+        return ("offline", "Empty URL".to_string(), None);
     }
 
     let has_explicit_scheme = trimmed.starts_with("http://") || trimmed.starts_with("https://");
@@ -62,73 +79,78 @@ pub async fn check_liveness(state: &SharedState, raw_url: &str) -> (&'static str
         .unwrap_or("");
 
     if authority.is_empty() {
-        return ("offline", "Invalid Host".to_string());
+        return ("offline", "Invalid Host".to_string(), None);
     }
 
     let (host, port, has_explicit_port) = parse_host_port(authority, default_port);
     let is_ip = host.parse::<IpAddr>().is_ok();
 
-    // Direct IP without scheme or explicit port stays a fast TCP connect check
     if is_ip && !has_explicit_scheme && !has_explicit_port {
         let ip = host.parse::<IpAddr>().unwrap();
+        let ip_str = Some(ip.to_string());
         let addr = SocketAddr::new(ip, port);
         return if tcp_connect_addr(addr).await {
-            ("online", "success".to_string())
+            ("online", "TCP OK".to_string(), ip_str)
         } else {
-            ("offline", "TCP Connection Failed".to_string())
+            ("offline", "TCP Connection Failed".to_string(), ip_str)
         };
     }
 
-    // Resolve IP(s) first so domain checks respect hosts overrides and short-TTL cache
     let ips: Vec<IpAddr> = if let Ok(ip) = host.parse::<IpAddr>() {
         vec![ip]
     } else {
         match resolve_ips(state, &host, port).await {
             Some(list) if !list.is_empty() => list,
-            _ => return ("offline", "DNS Resolution Failed".to_string()),
+            _ => return ("offline", "DNS Resolution Failed".to_string(), None),
         }
     };
 
-    let tcp_ok = {
-        let mut reachable = false;
+    let active_ip: Option<IpAddr> = {
+        let mut found = None;
         for ip in &ips {
             if tcp_connect_addr(SocketAddr::new(*ip, port)).await {
-                reachable = true;
+                found = Some(*ip);
                 break;
             }
         }
-        reachable
+        found
     };
 
-    if !tcp_ok {
+    let ip_str = active_ip
+        .or_else(|| ips.first().copied())
+        .map(|ip| ip.to_string());
+
+    if active_ip.is_none() {
         if !is_ip {
             invalidate_dns_cache(state, &host);
         }
-        return ("offline", "TCP Connection Failed".to_string());
+        return ("offline", "TCP Connection Failed".to_string(), ip_str);
     }
 
-    // For domains or explicit HTTP(S) URLs, verify HTTP response status
     if !is_ip || has_explicit_scheme {
         let probe_url = build_probe_url(scheme, &host, port, without_scheme);
         match http_status_check(&probe_url).await {
-            Ok(code) if is_healthy_status(code) => ("online", format!("HTTP {}", code.as_u16())),
+            Ok(code) if is_healthy_status(code) => {
+                ("online", format!("HTTP {}", code.as_u16()), ip_str)
+            }
             Ok(code) => {
                 if !is_ip && code.is_server_error() {
                     invalidate_dns_cache(state, &host);
                 }
-                ("offline", format!("HTTP {}", code.as_u16()))
+                ("offline", format!("HTTP {}", code.as_u16()), ip_str)
             }
             Err(reason) => {
                 if !is_ip {
                     invalidate_dns_cache(state, &host);
                 }
-                ("offline", reason)
+                ("offline", reason, ip_str)
             }
         }
     } else {
-        ("online", "success".to_string())
+        ("online", "TCP OK".to_string(), ip_str)
     }
 }
+
 
 fn build_probe_url(scheme: &str, host: &str, port: u16, without_scheme: &str) -> String {
     let path_and_query = match without_scheme.find('/') {
@@ -160,7 +182,6 @@ async fn http_status_check(url: &str) -> Result<StatusCode, String> {
     match head_resp {
         Ok(resp) => {
             let status = resp.status();
-            // Some servers/reverse proxies reject HEAD with 405 or 501; retry with GET
             if status == StatusCode::METHOD_NOT_ALLOWED || status == StatusCode::NOT_IMPLEMENTED {
                 let get_resp = client
                     .get(url)
@@ -172,13 +193,10 @@ async fn http_status_check(url: &str) -> Result<StatusCode, String> {
                 Ok(status)
             }
         }
-        Err(head_err) => {
-            // Fallback to GET if HEAD failed before receiving a status
-            match client.get(url).send().await {
-                Ok(get_resp) => Ok(get_resp.status()),
-                Err(_) => Err(format!("HTTP Probe Failed: {}", head_err)),
-            }
-        }
+        Err(head_err) => match client.get(url).send().await {
+            Ok(get_resp) => Ok(get_resp.status()),
+            Err(_) => Err(format!("HTTP Probe Failed: {}", head_err)),
+        },
     }
 }
 

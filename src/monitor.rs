@@ -1,5 +1,5 @@
 use crate::{
-    network::check_liveness,
+    network::check_liveness_with_metrics,
     state::{AppLink, SharedState, StatusUpdate},
 };
 use std::{collections::HashMap, sync::Arc, time::Duration};
@@ -14,14 +14,17 @@ pub async fn start_status_monitor(state: SharedState, mut check_rx: mpsc::Receiv
         let mut list = Vec::new();
         if let Ok(mut stmt) = db.prepare("SELECT id, name, url, icon, sort_order FROM apps") {
             if let Ok(iter) = stmt.query_map([], |row| {
-                Ok(AppLink {
-                    id: row.get(0)?,
-                    name: row.get(1)?,
-                    url: row.get(2)?,
-                    icon: row.get(3)?,
-                    sort_order: row.get(4).unwrap_or(0),
-                    status: "checking".to_string(),
-                })
+               Ok(AppLink {
+    id: row.get(0)?,
+    name: row.get(1)?,
+    url: row.get(2)?,
+    icon: row.get(3)?,
+    sort_order: row.get(4).unwrap_or(0),
+    status: "checking".to_string(),
+    latency_ms: None,
+    detail: String::new(),
+    resolved_ip: None,
+})
             }) {
                 for item in iter.flatten() {
                     list.push(item);
@@ -65,35 +68,79 @@ fn spawn_app_loop(
     active_tasks.insert(app_id, handle);
 }
 
+
+
 async fn perform_single_check(state: &SharedState, app: &AppLink) {
-    let (mut new_status, mut err_msg) = check_liveness(state, &app.url).await;
+    let (mut new_status, mut latency_ms, mut detail, mut resolved_ip) =
+        check_liveness_with_metrics(state, &app.url).await;
 
     if new_status == "offline" {
         tokio::time::sleep(Duration::from_millis(250)).await;
-        let (retry_status, retry_err) = check_liveness(state, &app.url).await;
+        let (retry_status, retry_latency, retry_detail, retry_ip) =
+            check_liveness_with_metrics(state, &app.url).await;
         if retry_status == "online" {
             new_status = "online";
+            latency_ms = retry_latency;
+            detail = retry_detail;
+            resolved_ip = retry_ip;
         } else {
-            err_msg = retry_err;
+            latency_ms = None;
+            detail = retry_detail;
+            resolved_ip = retry_ip;
         }
     }
 
-    let changed = {
+    let (status_changed, any_changed) = {
         let mut lock = state.status_map.write().unwrap();
         let prev = lock.get(&app.id).cloned();
-        lock.insert(app.id, new_status.to_string());
-        prev.as_deref() != Some(new_status)
+        let next = (
+            new_status.to_string(),
+            latency_ms,
+            detail.clone(),
+            resolved_ip.clone(),
+        );
+        let (st_chg, any_chg) = match prev {
+            Some((prev_status, prev_latency, prev_detail, prev_ip)) => (
+                prev_status != next.0,
+                prev_status != next.0
+                    || prev_latency != next.1
+                    || prev_detail != next.2
+                    || prev_ip != next.3,
+            ),
+            None => (true, true),
+        };
+        lock.insert(app.id, next);
+        (st_chg, any_chg)
     };
 
-    if changed {
+    if status_changed {
         if new_status == "offline" {
-            println!("🔴 [OFFLINE]   {:<20} | {} ({})", app.name, app.url, err_msg);
+            let target_label = match &resolved_ip {
+                Some(ip) => format!("{} [{}]", app.url, ip),
+                None => app.url.clone(),
+            };
+            println!(
+                "🔴 [OFFLINE]   {:<20} | {} ({})",
+                app.name, target_label, detail
+            );
         } else {
-            println!("🟢 [RECOVERED] {:<18} | {} is back ONLINE", app.name, app.url);
+            let ms_text = latency_ms
+                .map(|ms| format!("{}ms", ms))
+                .unwrap_or_else(|| "n/a".to_string());
+            println!(
+                "🟢 [RECOVERED] {:<18} | {} is ONLINE ({}, {})",
+                app.name, app.url, detail, ms_text
+            );
         }
+    }
+
+    if any_changed {
         let _ = state.ws_tx.send(vec![StatusUpdate {
             id: app.id,
             status: new_status.to_string(),
+            latency_ms,
+            detail,
+            resolved_ip,
         }]);
     }
 }

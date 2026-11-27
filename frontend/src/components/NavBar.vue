@@ -3,9 +3,9 @@
     <div class="max-w-6xl mx-auto px-6 h-16 flex items-center justify-between">
       <h1
         @click="$emit('go-home')"
-        class="text-2xl font-bold text-blue-600 dark:text-blue-400 tracking-wide cursor-pointer hover:opacity-80 transition-opacity font-croissant"
+        class="text-2xl font-bold text-green-600 dark:text-green-400 tracking-wide cursor-pointer hover:opacity-80 transition-opacity font-croissant"
       >
-        Joe Dash
+     መነሻ ቦርድ
       </h1>
 
       <div class="flex items-center gap-4">

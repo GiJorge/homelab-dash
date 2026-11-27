@@ -1,7 +1,60 @@
+<script setup>
+import { computed } from 'vue';
+
+const props = defineProps([
+  'name',
+  'url',
+  'icon',
+  'status',
+  'latency_ms',
+  'detail',
+  'resolved_ip'
+]);
+
+const isImg = computed(() => {
+  return props.icon && (props.icon.startsWith('http') || props.icon.startsWith('/'));
+});
+
+const formatUrl = (url) => {
+  if (!url) return '';
+  return url
+    .replace('https://', '')
+    .replace('http://', '')
+    .replace(/\/$/, '');
+};
+
+const extractPort = (url) => {
+  if (!url) return '';
+  const cleaned = url.replace(/^https?:\/\//, '').split('/')[0];
+  const match = cleaned.match(/:(\d+)$/);
+  return match ? `:${match[1]}` : '';
+};
+
+const offlineTarget = computed(() => {
+  if (!props.resolved_ip) return formatUrl(props.url);
+  const port = extractPort(props.url);
+  if (props.resolved_ip.includes(':') || !port) {
+    return props.resolved_ip;
+  }
+  return `${props.resolved_ip}${port}`;
+});
+
+const tooltipText = computed(() => {
+  const targetWithPort = offlineTarget.value;
+  const ipPart = props.resolved_ip ? ` [${targetWithPort}]` : '';
+  const base = `${props.name} (${props.url}${ipPart})`;
+  if (props.status === 'offline') {
+    return `${base} — Offline: ${props.detail || 'Unreachable'}`;
+  }
+  const ms = props.latency_ms != null ? `${props.latency_ms} ms` : 'online';
+  return `${base} — ${ms}${props.detail ? ` (${props.detail})` : ''}`;
+});
+</script>
 <template>
   <a
     :href="status === 'offline' ? '#' : url"
     :target="status === 'offline' ? '_self' : '_blank'"
+    :title="tooltipText"
     :class="[
       'w-full h-full flex flex-col items-center justify-center text-center',
       status === 'offline' ? 'cursor-not-allowed' : 'cursor-pointer'
@@ -23,37 +76,23 @@
 
       <div>
         <h3 class="font-bold text-lg text-slate-800 dark:text-amber-300 kelly-slab-regular">{{ name }}</h3>
-        <p v-if="status === 'offline'" class="text-[9px] text-red-500 font-semibold uppercase tracking-wider mt-1">
-          Offline
-        </p>
-        <p v-else class="text-[10px] text-blue-900 dark:text-amber-50 uppercase tracking-[0.2em] mt-1 truncate w-40">
-          {{ formatUrl(url) }}
-        </p>
+        <template v-if="status === 'offline'">
+          <p class="text-[9px] text-red-500 font-semibold uppercase tracking-wider mt-1">
+            {{ detail || 'Offline' }}
+          </p>
+          <p class="text-[10px] font-mono text-red-400/90 mt-0.5 truncate w-40">
+            {{ offlineTarget }}
+          </p>
+        </template>
+        <template v-else>
+          <p class="text-[10px] text-blue-900 dark:text-amber-50 uppercase tracking-[0.2em] mt-1 truncate w-40">
+            {{ formatUrl(url) }}
+          </p>
+          <p v-if="latency_ms != null" class="text-[10px] font-mono text-emerald-600 dark:text-emerald-400 mt-0.5">
+            {{ latency_ms }} ms
+          </p>
+        </template>
       </div>
     </div>
   </a>
 </template>
-
-<script setup>
-import { computed } from 'vue'
-
-// Added 'status' to expected props (Go passes "online" or "offline")
-const props = defineProps(['name', 'url', 'icon', 'status'])
-
-const isImg = computed(() => {
-  return props.icon && (props.icon.startsWith('http') || props.icon.startsWith('/'))
-})
-
-const formatUrl = (url) => {
-  if (!url) return '';
-  return url
-    .replace('https://', '')
-    .replace('http://', '')
-    .replace(/\/$/, '');
-};
-
-const limitString = (text, limit = 20) => {
-  if (!text) return '';
-  return text.length > limit ? text.substring(0, limit) + '...' : text;
-}
-</script>

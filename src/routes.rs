@@ -21,14 +21,24 @@ pub struct ReorderRequest {
     pub ids: Vec<i64>,
 }
 
+pub fn configure_sqlite(conn: &Connection) -> rusqlite::Result<()> {
+    conn.execute_batch(
+        "PRAGMA journal_mode = WAL;
+         PRAGMA synchronous = NORMAL;
+         PRAGMA busy_timeout = 5000;",
+    )?;
+    Ok(())
+}
 
 pub fn ensure_schema(conn: &Connection) -> rusqlite::Result<()> {
+    configure_sqlite(conn)?;
+
     conn.execute(
         "CREATE TABLE IF NOT EXISTS apps (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
-            name TEXT,
-            url TEXT,
-            icon TEXT,
+            name TEXT NOT NULL,
+            url TEXT NOT NULL,
+            icon TEXT NOT NULL DEFAULT '',
             sort_order INTEGER NOT NULL DEFAULT 0
         )",
         [],
@@ -48,15 +58,34 @@ pub fn ensure_schema(conn: &Connection) -> rusqlite::Result<()> {
     Ok(())
 }
 
-pub async fn get_apps(State(state): State<SharedState>) -> Result<Json<Vec<AppLink>>, StatusCode> {
+fn normalize_app_input(mut payload: AppLink) -> Result<AppLink, (StatusCode, String)> {
+    payload.name = payload.name.trim().to_string();
+    payload.url = payload.url.trim().to_string();
+    payload.icon = payload.icon.trim().to_string();
+
+    if payload.name.is_empty() {
+        return Err((StatusCode::BAD_REQUEST, "App name is required".to_string()));
+    }
+    if payload.url.is_empty() {
+        return Err((StatusCode::BAD_REQUEST, "App URL is required".to_string()));
+    }
+
+    Ok(payload)
+}
+
+pub async fn get_apps(
+    State(state): State<SharedState>,
+) -> Result<Json<Vec<AppLink>>, (StatusCode, String)> {
     let rows_data: Vec<(i64, String, String, String, i64)> = {
-        let db = state
-            .db
-            .lock()
-            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        let db = state.db.lock().map_err(|_| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Database lock error".to_string(),
+            )
+        })?;
         let mut stmt = db
             .prepare("SELECT id, name, url, icon, sort_order FROM apps ORDER BY sort_order ASC, id ASC")
-            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
         let iter = stmt
             .query_map([], |row| {
                 Ok((
@@ -67,46 +96,66 @@ pub async fn get_apps(State(state): State<SharedState>) -> Result<Json<Vec<AppLi
                     row.get(4)?,
                 ))
             })
-            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
 
         let mut list = Vec::new();
         for item in iter {
-            list.push(item.map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?);
+            list.push(item.map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?);
         }
         list
     };
 
-    let status_lock = state
-        .status_map
-        .read()
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    let apps = rows_data
-        .into_iter()
-        .map(|(id, name, url, icon, sort_order)| AppLink {
+    let status_lock = state.status_map.read().map_err(|_| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Status map lock error".to_string(),
+        )
+    })?;
+
+   let apps = rows_data
+    .into_iter()
+    .map(|(id, name, url, icon, sort_order)| match status_lock.get(&id) {
+        Some((status, latency_ms, detail, resolved_ip)) => AppLink {
             id,
             name,
             url,
             icon,
             sort_order,
-            status: status_lock
-                .get(&id)
-                .cloned()
-                .unwrap_or_else(|| "checking".to_string()),
-        })
-        .collect();
+            status: status.clone(),
+            latency_ms: *latency_ms,
+            detail: detail.clone(),
+            resolved_ip: resolved_ip.clone(),
+        },
+        None => AppLink {
+            id,
+            name,
+            url,
+            icon,
+            sort_order,
+            status: "checking".to_string(),
+            latency_ms: None,
+            detail: String::new(),
+            resolved_ip: None,
+        },
+    })
+    .collect();
 
     Ok(Json(apps))
 }
 
 pub async fn create_app(
     State(state): State<SharedState>,
-    Json(mut payload): Json<AppLink>,
-) -> Result<Json<AppLink>, StatusCode> {
+    Json(payload): Json<AppLink>,
+) -> Result<Json<AppLink>, (StatusCode, String)> {
+    let mut payload = normalize_app_input(payload)?;
+
     let (id, next_order) = {
-        let db = state
-            .db
-            .lock()
-            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        let db = state.db.lock().map_err(|_| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Database lock error".to_string(),
+            )
+        })?;
         let max_order: i64 = db
             .query_row("SELECT COALESCE(MAX(sort_order), -1) FROM apps", [], |row| {
                 row.get(0)
@@ -118,13 +167,15 @@ pub async fn create_app(
             "INSERT INTO apps (name, url, icon, sort_order) VALUES (?1, ?2, ?3, ?4)",
             params![payload.name, payload.url, payload.icon, order],
         )
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
         (db.last_insert_rowid(), order)
     };
 
     payload.id = id;
     payload.sort_order = next_order;
     payload.status = "checking".to_string();
+    payload.latency_ms = None;
+    payload.detail = String::new();
 
     let _ = state.check_tx.send(payload.clone()).await;
     Ok(Json(payload))
@@ -133,22 +184,28 @@ pub async fn create_app(
 pub async fn update_app(
     State(state): State<SharedState>,
     Path(id): Path<i64>,
-    Json(mut payload): Json<AppLink>,
-) -> Result<Json<AppLink>, StatusCode> {
+    Json(payload): Json<AppLink>,
+) -> Result<Json<AppLink>, (StatusCode, String)> {
+    let mut payload = normalize_app_input(payload)?;
+
     {
-        let db = state
-            .db
-            .lock()
-            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        let db = state.db.lock().map_err(|_| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Database lock error".to_string(),
+            )
+        })?;
         db.execute(
             "UPDATE apps SET name = ?1, url = ?2, icon = ?3 WHERE id = ?4",
             params![payload.name, payload.url, payload.icon, id],
         )
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     }
 
     payload.id = id;
     payload.status = "checking".to_string();
+    payload.latency_ms = None;
+    payload.detail = String::new();
 
     let _ = state.check_tx.send(payload.clone()).await;
     Ok(Json(payload))
@@ -157,38 +214,43 @@ pub async fn update_app(
 pub async fn reorder_apps(
     State(state): State<SharedState>,
     Json(payload): Json<ReorderRequest>,
-) -> Result<StatusCode, StatusCode> {
-    let mut db = state
-        .db
-        .lock()
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+) -> Result<StatusCode, (StatusCode, String)> {
+    let mut db = state.db.lock().map_err(|_| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Database lock error".to_string(),
+        )
+    })?;
     let tx = db
         .transaction()
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
 
     for (idx, app_id) in payload.ids.iter().enumerate() {
         tx.execute(
             "UPDATE apps SET sort_order = ?1 WHERE id = ?2",
             params![idx as i64, app_id],
         )
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     }
 
-    tx.commit().map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    tx.commit()
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     Ok(StatusCode::NO_CONTENT)
 }
 
 pub async fn delete_app(
     State(state): State<SharedState>,
     Path(id): Path<i64>,
-) -> Result<StatusCode, StatusCode> {
+) -> Result<StatusCode, (StatusCode, String)> {
     {
-        let db = state
-            .db
-            .lock()
-            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        let db = state.db.lock().map_err(|_| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Database lock error".to_string(),
+            )
+        })?;
         db.execute("DELETE FROM apps WHERE id = ?1", params![id])
-            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     }
 
     if let Ok(mut lock) = state.status_map.write() {
@@ -253,15 +315,18 @@ async fn handle_socket(socket: WebSocket, state: SharedState) {
     let (mut sender, mut receiver) = socket.split();
     let mut rx = state.ws_tx.subscribe();
 
-    let initial: Vec<StatusUpdate> = {
-        let lock = state.status_map.read().unwrap();
-        lock.iter()
-            .map(|(&id, status)| StatusUpdate {
-                id,
-                status: status.clone(),
-            })
-            .collect()
-    };
+  let initial: Vec<StatusUpdate> = {
+    let lock = state.status_map.read().unwrap();
+    lock.iter()
+        .map(|(&id, (status, latency_ms, detail, resolved_ip))| StatusUpdate {
+            id,
+            status: status.clone(),
+            latency_ms: *latency_ms,
+            detail: detail.clone(),
+            resolved_ip: resolved_ip.clone(),
+        })
+        .collect()
+};
 
     if !initial.is_empty() {
         if let Ok(msg) = serde_json::to_string(&initial) {
