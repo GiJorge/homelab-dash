@@ -4,6 +4,8 @@ A lightweight, self-hosted homelab dashboard and live service status monitor bui
 
 Designed to run cleanly on Linux servers and **Android (Termux)**, with real-time WebSocket updates, DNS/hosts resolution, explicit port tracking, and optional dynamic polling intervals to balance responsiveness with battery life.
 
+![App Screenshot](Screenshot.png)
+
 ## Features
 
 - **Single-Binary Deployment:** Embeds the built Vue (`frontend/dist`) assets into the Rust executable via `rust-embed`, with SPA fallback routing.
