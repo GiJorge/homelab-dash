@@ -205,6 +205,7 @@ fn is_healthy_status(code: StatusCode) -> bool {
         || code.is_redirection()
         || code == StatusCode::UNAUTHORIZED
         || code == StatusCode::FORBIDDEN
+        || code == StatusCode::NOT_FOUND
 }
 
 fn invalidate_dns_cache(state: &SharedState, host: &str) {

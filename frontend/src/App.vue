@@ -181,14 +181,26 @@ const saveEdit = async (formData) => {
   }
 };
 
+const handleVisibilityChange = () => {
+  if (!document.hidden) {
+    fetchApps();
+    connectWebSocket();
+  }
+};
+
 onMounted(async () => {
   await fetchApps();
   connectWebSocket();
+  document.addEventListener('visibilitychange', handleVisibilityChange);
 });
 
 onUnmounted(() => {
+  document.removeEventListener('visibilitychange', handleVisibilityChange);
   if (reconnectTimer) clearTimeout(reconnectTimer);
-  if (socket) socket.close();
+  if (socket) {
+    socket.onclose = null;
+    socket.close();
+  }
 });
 </script>
 

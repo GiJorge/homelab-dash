@@ -43,6 +43,31 @@ pub async fn start_status_monitor(state: SharedState, mut check_rx: mpsc::Receiv
     }
 }
 
+// fn spawn_app_loop(
+//     state: &SharedState,
+//     active_tasks: &mut HashMap<i64, JoinHandle<()>>,
+//     app: AppLink,
+// ) {
+//     let app_id = app.id;
+//     if let Some(old_handle) = active_tasks.remove(&app_id) {
+//         old_handle.abort();
+//     }
+
+//     let state_clone = Arc::clone(state);
+//     let handle = tokio::spawn(async move {
+//         perform_single_check(&state_clone, &app).await;
+
+//         let mut interval = tokio::time::interval(Duration::from_secs(5));
+//         interval.tick().await;
+//         loop {
+//             interval.tick().await;
+//             perform_single_check(&state_clone, &app).await;
+//         }
+//     });
+
+//     active_tasks.insert(app_id, handle);
+// }
+
 fn spawn_app_loop(
     state: &SharedState,
     active_tasks: &mut HashMap<i64, JoinHandle<()>>,
@@ -57,18 +82,35 @@ fn spawn_app_loop(
     let handle = tokio::spawn(async move {
         perform_single_check(&state_clone, &app).await;
 
-        let mut interval = tokio::time::interval(Duration::from_secs(5));
-        interval.tick().await;
-        loop {
-            interval.tick().await;
-            perform_single_check(&state_clone, &app).await;
-        }
+      loop {
+    let mut waited = 0u64;
+    let target_wait = if state_clone.ws_tx.receiver_count() > 0 {
+        5
+    } else {
+        240
+    };
+
+    while waited < target_wait {
+        let step = if state_clone.ws_tx.receiver_count() > 0 {
+            // If a watcher just connected during a long idle sleep, switch to 5s cadence
+            if waited >= 5 {
+                break;
+            }
+            1
+        } else {
+            2
+        };
+        let actual_step = step.min(target_wait - waited);
+        tokio::time::sleep(Duration::from_secs(actual_step)).await;
+        waited += actual_step;
+    }
+
+    perform_single_check(&state_clone, &app).await;
+}
     });
 
     active_tasks.insert(app_id, handle);
 }
-
-
 
 async fn perform_single_check(state: &SharedState, app: &AppLink) {
     let (mut new_status, mut latency_ms, mut detail, mut resolved_ip) =
